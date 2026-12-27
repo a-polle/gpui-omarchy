@@ -7,7 +7,11 @@ use std::{
     collections::HashMap,
     io::{Read as _, Write as _},
     os::unix::net::UnixStream,
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::Duration,
 };
@@ -48,6 +52,14 @@ struct Trace {
     destroyed_primary_devices: Vec<u32>,
 }
 
+#[derive(Clone, Copy)]
+enum SeatDevice {
+    Pointer,
+    Keyboard,
+    Clipboard,
+    Primary,
+}
+
 enum ServerCommand {
     SendGlobal {
         spec: GlobalSpec,
@@ -60,6 +72,13 @@ enum ServerCommand {
     SendSeatCapabilities {
         global_name: u32,
         capabilities: u32,
+        ack: mpsc::Sender<()>,
+    },
+    SendDeviceEvent {
+        global_name: u32,
+        device: SeatDevice,
+        opcode: u16,
+        args: Vec<u32>,
         ack: mpsc::Sender<()>,
     },
     Snapshot(mpsc::Sender<Trace>),
@@ -117,6 +136,22 @@ impl MockCompositor {
                 ack: ack_tx,
             })
             .expect("send seat capabilities command");
+        ack_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("mock compositor ack");
+    }
+
+    fn send_device_event(&self, global_name: u32, device: SeatDevice, opcode: u16, args: &[u32]) {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        self.commands
+            .send(ServerCommand::SendDeviceEvent {
+                global_name,
+                device,
+                opcode,
+                args: args.to_vec(),
+                ack: ack_tx,
+            })
+            .expect("send device event command");
         ack_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("mock compositor ack");
@@ -280,6 +315,29 @@ fn run_mock_compositor(
                         let _ = stream.write_all(&encode_seat_capabilities(seat_oid, capabilities));
                         let _ = stream.flush();
                     }
+                    let _ = ack.send(());
+                }
+                ServerCommand::SendDeviceEvent {
+                    global_name,
+                    device,
+                    opcode,
+                    args,
+                    ack,
+                } => {
+                    let objects = match device {
+                        SeatDevice::Pointer => &pointer_objects,
+                        SeatDevice::Keyboard => &keyboard_objects,
+                        SeatDevice::Clipboard => &data_device_objects,
+                        SeatDevice::Primary => &primary_device_objects,
+                    };
+                    let (&object_id, _) = objects
+                        .iter()
+                        .find(|&(_, &name)| name == global_name)
+                        .expect("bound seat device");
+                    let payload: Vec<_> = args.into_iter().flat_map(u32::to_ne_bytes).collect();
+                    let mut msg = Vec::new();
+                    push_message(&mut msg, object_id, opcode, &payload);
+                    stream.write_all(&msg).expect("write device event");
                     let _ = ack.send(());
                 }
                 ServerCommand::Snapshot(reply) => {
@@ -503,30 +561,36 @@ fn seat_global(name: u32, version: u32, caps: wl_seat::Capability) -> GlobalSpec
     }
 }
 
-struct SyncNoop;
-delegate_noop!(SyncNoop: ignore wl_callback::WlCallback);
+impl Dispatch<wl_callback::WlCallback, Arc<AtomicBool>> for WaylandClientStatePtr {
+    fn event(
+        _: &mut Self,
+        _: &wl_callback::WlCallback,
+        _: wl_callback::Event,
+        done: &Arc<AtomicBool>,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        done.store(true, Ordering::Release);
+    }
+}
 
 fn sync_and_pump(connection: &WaylandConnection, event_loop: &mut calloop::EventLoop<'static, ()>) {
-    let conn = {
+    let (conn, qh) = {
         let state = connection.0.borrow();
-        let backend = state
-            .globals
-            .shm
-            .backend()
-            .upgrade()
-            .expect("live Wayland backend");
-        Connection::from_backend(backend)
+        (state.clipboard.connection.clone(), state.globals.qh.clone())
     };
+    // Barrier the registry event, the seat's capabilities, and the resulting device requests.
     for _ in 0..3 {
-        event_loop
-            .dispatch(Some(Duration::from_millis(5)), &mut ())
-            .expect("dispatch event loop");
-        let mut queue = conn.new_event_queue::<SyncNoop>();
-        let _cb = conn.display().sync(&queue.handle(), ());
-        queue.roundtrip(&mut SyncNoop).expect("roundtrip");
-        event_loop
-            .dispatch(Some(Duration::ZERO), &mut ())
-            .expect("dispatch pending");
+        let done = Arc::new(AtomicBool::new(false));
+        conn.display().sync(&qh, done.clone());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done.load(Ordering::Acquire) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "mock compositor did not answer sync");
+            event_loop
+                .dispatch(Some(remaining), &mut ())
+                .expect("dispatch event loop");
+        }
     }
 }
 
@@ -539,8 +603,9 @@ fn attach_mock(
 )> {
     let (compositor, stream) = MockCompositor::start(globals);
     let mut event_loop = calloop::EventLoop::<()>::try_new().expect("EventLoop::try_new");
-    let (common, _main_rx, _power_rx) = LinuxCommon::new(event_loop.get_signal());
+    let (common, main_rx, power_rx) = LinuxCommon::new(event_loop.get_signal());
     let common = Rc::new(RefCell::new(common));
+    LinuxCommon::register_sources(&common, &event_loop.handle(), main_rx, power_rx)?;
     let environment = GraphicalEnvironment::default();
     let connection = WaylandConnection::attach(
         event_loop.handle(),
@@ -688,9 +753,7 @@ fn removing_the_bound_seat_releases_its_devices_and_allows_rebinding() {
         .update(SerialKind::MousePress, 42);
 
     compositor.send_global_remove(1);
-    sync_and_pump(&connection, &mut event_loop);
-
-    // Late capabilities on the removed seat must not re-bind anything.
+    // Queue late capabilities before dispatching the removal.
     compositor.send_seat_capabilities(1, all_caps.bits());
     sync_and_pump(&connection, &mut event_loop);
 
@@ -752,4 +815,223 @@ fn removing_the_bound_seat_releases_its_devices_and_allows_rebinding() {
         assert!(state.data_device.is_some());
         assert!(state.primary_selection.is_some());
     }
+}
+
+#[test]
+fn removing_the_bound_seat_rebinds_a_supported_startup_seat() {
+    let caps = wl_seat::Capability::Keyboard | wl_seat::Capability::Pointer;
+    let mut globals = required_non_seat_globals();
+    globals.push(seat_global(1, 9, caps));
+    globals.push(seat_global(2, 4, caps));
+    globals.push(seat_global(3, 9, caps));
+    globals.push(seat_global(4, 9, caps));
+    let (compositor, mut event_loop, connection) = attach_mock(globals).expect("attach");
+
+    compositor.send_global_remove(1);
+    sync_and_pump(&connection, &mut event_loop);
+
+    assert_eq!(connection.0.borrow().wl_seat_global, Some(3));
+    let trace = compositor.snapshot();
+    assert_eq!(trace.seat_binds, vec![(1, 9), (3, 9)]);
+    assert_eq!(trace.released_seats, vec![1]);
+    assert_eq!(trace.keyboard_binds, vec![1, 3]);
+    assert_eq!(trace.pointer_binds, vec![1, 3]);
+    assert_eq!(trace.data_device_binds, vec![1, 3]);
+    assert_eq!(trace.primary_device_binds, vec![1, 3]);
+}
+
+#[test]
+fn removing_the_bound_seat_rebinds_a_seat_announced_at_runtime() {
+    let caps = wl_seat::Capability::Keyboard | wl_seat::Capability::Pointer;
+    let mut globals = required_non_seat_globals();
+    globals.push(seat_global(1, 9, caps));
+    let (compositor, mut event_loop, connection) = attach_mock(globals).expect("attach");
+
+    compositor.send_global(seat_global(74, 9, caps));
+    sync_and_pump(&connection, &mut event_loop);
+    assert_eq!(compositor.snapshot().seat_binds, vec![(1, 9)]);
+
+    compositor.send_global_remove(1);
+    sync_and_pump(&connection, &mut event_loop);
+
+    assert_eq!(connection.0.borrow().wl_seat_global, Some(74));
+    let trace = compositor.snapshot();
+    assert_eq!(trace.seat_binds, vec![(1, 9), (74, 9)]);
+    assert_eq!(trace.released_seats, vec![1]);
+    assert_eq!(trace.keyboard_binds, vec![1, 74]);
+    assert_eq!(trace.pointer_binds, vec![1, 74]);
+    assert_eq!(trace.data_device_binds, vec![1, 74]);
+    assert_eq!(trace.primary_device_binds, vec![1, 74]);
+}
+
+#[test]
+fn removing_the_bound_seat_invalidates_both_selections() {
+    let mut globals = required_non_seat_globals();
+    globals.push(seat_global(1, 9, wl_seat::Capability::Keyboard));
+    let (compositor, mut event_loop, connection) = attach_mock(globals).expect("attach");
+
+    // Server-created offer IDs start at 0xff00_0000.
+    compositor.send_device_event(
+        1,
+        SeatDevice::Clipboard,
+        wl_data_device::EVT_DATA_OFFER_OPCODE,
+        &[0xff00_0000],
+    );
+    compositor.send_device_event(
+        1,
+        SeatDevice::Primary,
+        zwp_primary_selection_device_v1::EVT_DATA_OFFER_OPCODE,
+        &[0xff00_0001],
+    );
+    sync_and_pump(&connection, &mut event_loop);
+
+    let cached_item = || gpui::ClipboardItem::new_string("from seat 1".into());
+    let (clipboard_generation, primary_generation) = {
+        let mut state = connection.0.borrow_mut();
+        assert_eq!(state.data_offers.len(), 1);
+        assert!(state.primary_data_offer.is_some());
+        let clipboard = &mut state.clipboard;
+        let clipboard_generation = clipboard.selection.generation;
+        let primary_generation = clipboard.primary.generation;
+        assert!(
+            clipboard
+                .selection
+                .complete_read(clipboard_generation, Ok(cached_item()))
+        );
+        assert!(
+            clipboard
+                .primary
+                .complete_read(primary_generation, Ok(cached_item()))
+        );
+        (clipboard_generation, primary_generation)
+    };
+    assert!(connection.read_from_clipboard().is_some());
+    assert!(connection.read_from_primary().is_some());
+
+    compositor.send_global_remove(1);
+    sync_and_pump(&connection, &mut event_loop);
+
+    assert_eq!(
+        (
+            connection.read_from_clipboard().is_some(),
+            connection.read_from_primary().is_some()
+        ),
+        (false, false),
+        "both public read paths must discard the removed seat's cached item"
+    );
+    let mut state = connection.0.borrow_mut();
+    assert!(state.data_offers.is_empty());
+    assert!(state.primary_data_offer.is_none());
+    let clipboard = &mut state.clipboard;
+    assert_eq!(clipboard.selection.generation, clipboard_generation + 1);
+    assert_eq!(clipboard.primary.generation, primary_generation + 1);
+    assert!(
+        !clipboard
+            .selection
+            .complete_read(clipboard_generation, Ok(cached_item()))
+    );
+    assert!(
+        !clipboard
+            .primary
+            .complete_read(primary_generation, Ok(cached_item()))
+    );
+}
+
+#[test]
+fn pointer_only_replacement_does_not_inherit_keyboard_modifiers() {
+    let caps = wl_seat::Capability::Keyboard | wl_seat::Capability::Pointer;
+    let mut globals = required_non_seat_globals();
+    globals.push(seat_global(1, 9, caps));
+    let (compositor, mut event_loop, connection) = attach_mock(globals).expect("attach");
+    {
+        let mut state = connection.0.borrow_mut();
+        assert!(state.wl_keyboard.is_some());
+        state.modifiers = Modifiers {
+            control: true,
+            alt: true,
+            shift: true,
+            platform: true,
+            function: true,
+        };
+        state.capslock.on = true;
+    }
+
+    compositor.send_global_remove(1);
+    sync_and_pump(&connection, &mut event_loop);
+    compositor.send_global(seat_global(74, 9, wl_seat::Capability::Pointer));
+    sync_and_pump(&connection, &mut event_loop);
+
+    let trace = compositor.snapshot();
+    assert_eq!(trace.pointer_binds, vec![1, 74]);
+    assert_eq!(trace.keyboard_binds, vec![1]);
+    let state = connection.0.borrow();
+    assert_eq!(state.wl_seat_global, Some(74));
+    assert!(state.wl_keyboard.is_none());
+    assert_eq!(
+        (state.modifiers, state.capslock),
+        (Modifiers::default(), Capslock::default())
+    );
+}
+
+#[test]
+fn input_queued_after_seat_removal_cannot_restore_old_serials() {
+    let caps = wl_seat::Capability::Keyboard | wl_seat::Capability::Pointer;
+    let mut globals = required_non_seat_globals();
+    globals.push(seat_global(1, 9, caps));
+    let (compositor, mut event_loop, connection) = attach_mock(globals).expect("attach");
+
+    compositor.send_global_remove(1);
+    compositor.send_device_event(
+        1,
+        SeatDevice::Pointer,
+        wl_pointer::EVT_BUTTON_OPCODE,
+        &[42, 0, 0x110, wl_pointer::ButtonState::Pressed as u32],
+    );
+    compositor.send_device_event(
+        1,
+        SeatDevice::Keyboard,
+        wl_keyboard::EVT_KEY_OPCODE,
+        &[43, 0, 30, wl_keyboard::KeyState::Pressed as u32],
+    );
+    sync_and_pump(&connection, &mut event_loop);
+
+    let state = connection.0.borrow();
+    assert_eq!(state.wl_seat_global, None);
+    assert_eq!(
+        (
+            state.serial_tracker.get(SerialKind::MousePress).as_raw(),
+            state.serial_tracker.get(SerialKind::KeyPress).as_raw(),
+        ),
+        (0, 0),
+    );
+}
+
+#[test]
+fn removing_the_bound_seat_cancels_a_pending_incoming_drop() {
+    let mut globals = required_non_seat_globals();
+    globals.push(seat_global(1, 9, wl_seat::Capability::Pointer));
+    let (compositor, mut event_loop, connection) = attach_mock(globals).expect("attach");
+
+    compositor.send_device_event(
+        1,
+        SeatDevice::Clipboard,
+        wl_data_device::EVT_DATA_OFFER_OPCODE,
+        &[0xff00_0000],
+    );
+    sync_and_pump(&connection, &mut event_loop);
+    let cancel = {
+        let mut state = connection.0.borrow_mut();
+        state.drag.offer = Some(state.data_offers.pop().expect("incoming offer"));
+        state.drag.drop_pending();
+        assert!(state.drag.dropped);
+        state.drag.cancel.clone()
+    };
+
+    compositor.send_global_remove(1);
+    sync_and_pump(&connection, &mut event_loop);
+
+    let state = connection.0.borrow();
+    assert!(cancel.load(Ordering::Acquire));
+    assert!(state.drag.offer.is_none());
+    assert!(!state.drag.dropped);
 }

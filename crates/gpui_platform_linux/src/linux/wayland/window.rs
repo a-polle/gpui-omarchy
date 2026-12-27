@@ -1727,7 +1727,6 @@ mod deferred_frame_tests {
             primary_selection_manager: None,
             wm_base: xdg_wm_base::XdgWmBase::inert(backend.clone()),
             shm: wl_shm::WlShm::inert(backend.clone()),
-            seat: wl_seat::WlSeat::inert(backend.clone()),
             viewporter: None,
             presentation: None,
             fractional_scale_manager: None,
